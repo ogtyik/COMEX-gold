@@ -1,0 +1,80 @@
+name: XAU Yahoo 1m-5m (monthly)
+
+on:
+  schedule:
+    # 每天 21:30 UTC = 香港時間 05:30（COMEX 期金 23:00–22:00 UTC 交易，留半小時餘量）
+    - cron: "30 21 * * *"
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: "Yahoo 代碼（預設 GC=F 期金；現貨 XAUUSD=X 已失效）"
+        required: false
+        default: "GC=F"
+      intervals:
+        description: "粒度，逗號分隔（1m,5m）"
+        required: false
+        default: "1m,5m"
+      days:
+        description: "往回抓幾天（1m 自動夾到 7 天、5m 夾到 30 天）"
+        required: false
+        default: "30"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xau-yahoo
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: 檢出
+        uses: actions/checkout@v4
+
+      - name: 設定 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安裝依賴
+        run: pip install -r requirements.txt
+
+      - name: 離線自檢（不碰網路）
+        run: python tests/verify_offline.py
+
+      - name: 抓取
+        env:
+          SYMBOL: ${{ inputs.symbol || 'GC=F' }}
+          INTERVALS: ${{ inputs.intervals || '1m,5m' }}
+          DAYS: ${{ inputs.days || '30' }}
+        run: python fetch_xau_yahoo.py --symbol "$SYMBOL" --intervals "$INTERVALS" --days "$DAYS"
+
+      - name: 提交資料
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --staged --quiet; then
+            echo "### 本次無新資料（已全部存在）" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          FILES=$(git diff --staged --name-only | wc -l)
+          ROWS=$(git diff --staged --numstat | awk '{s+=$1} END {print s+0}')
+          git commit -m "data: XAU $(date -u '+%Y-%m-%d %H:%M UTC') (+${ROWS} 行, ${FILES} 檔)"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          git push
+          echo "### 已提交 ${FILES} 個檔、新增 ${ROWS} 行" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上傳產物（備份，防 commit 失敗）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xau-yahoo-data-${{ github.run_number }}
+          path: data/*.csv
+          if-no-files-found: warn
+          retention-days: 14

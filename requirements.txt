@@ -1,0 +1,2 @@
+# 依賴：主力腳本只用標準庫；XLSX 輸出才需要 openpyxl
+openpyxl>=3.1.2
