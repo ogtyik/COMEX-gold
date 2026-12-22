@@ -29,7 +29,11 @@ on:
         required: false
       workers:
         description: "并发小时数"
-        default: "8"
+        default: "4"
+        required: false
+      batch:
+        description: "每批抓多少小时（批间自动提交，防止超时丢进度）"
+        default: "40"
         required: false
 
 permissions:
@@ -60,13 +64,38 @@ jobs:
           END: ${{ github.event.inputs.end }}
           DAYS: ${{ github.event.inputs.days }}
           WORKERS: ${{ github.event.inputs.workers }}
+          BATCH: ${{ github.event.inputs.batch }}
         run: |
-          W="${WORKERS:-8}"
+          W="${WORKERS:-4}"
+          B="${BATCH:-40}"
+          git config user.name  "xau-duka-bot"
+          git config user.email "actions@users.noreply.github.com"
           if [ "$MODE" = "backfill" ] && [ -n "$START" ] && [ -n "$END" ]; then
-            python3 -u fetch_duka.py --start "$START" --end "$END" --grans 1,5 --out data --workers "$W"
+            RANGE="--start $START --end $END"
           else
-            python3 -u fetch_duka.py --days "${DAYS:-4}" --grans 1,5 --out data --workers "$W"
+            RANGE="--days ${DAYS:-4}"
           fi
+          # 分批跑：每批 --max-hours 小时，跑完立即提交；连续两批零新增就收工
+          idle=0
+          for k in 1 2 3 4 5 6 7 8; do
+            echo "::group::batch $k"
+            set +e
+            python3 -u fetch_duka.py $RANGE --grans 1,5 --out data --workers "$W" --max-hours "$B"
+            rc=$?
+            set -e
+            git add data
+            if git diff --cached --quiet; then
+              idle=$((idle + 1))
+              echo "本批无新增（连续 $idle 批）"
+            else
+              idle=0
+              git commit -m "data: XAUUSD dukascopy batch $k $(date -u +%H:%MZ)"
+              git push
+            fi
+            echo "::endgroup::"
+            if [ "$rc" = "3" ]; then echo "无待抓小时，提前结束"; break; fi
+            if [ "$idle" -ge 2 ]; then echo "连续两批无进展，提前结束"; break; fi
+          done
 
       - name: 汇总
         if: github.event.inputs.mode != 'selftest' && always()

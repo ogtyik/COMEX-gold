@@ -22,7 +22,15 @@ import os, sys, csv, lzma, time, struct, argparse, datetime as dt
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-HOSTS = ("freeserv.dukascopy.com", "datafeed.dukascopy.com")
+class NotFound(Exception):
+    """该小时档尚未发布（404）——不重试，直接跳过。"""
+
+
+# 依次尝试：先 https 主备，再退到 http（省掉 TLS 握手，机房线路抖动时更稳）
+HOSTS = (("https", "freeserv.dukascopy.com"),
+         ("https", "datafeed.dukascopy.com"),
+         ("http", "freeserv.dukascopy.com"),
+         ("http", "datafeed.dukascopy.com"))
 UA = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
@@ -37,18 +45,18 @@ def log(*a):
     print(*a, flush=True)
 
 
-def hour_url(host, inst, t):
-    return "https://%s/datafeed/%s/%d/%02d/%02d/%02dh_ticks.bi5" % (
-        host, inst, t.year, t.month - 1, t.day, t.hour)
+def hour_url(scheme, host, inst, t):
+    return "%s://%s/datafeed/%s/%d/%02d/%02d/%02dh_ticks.bi5" % (
+        scheme, host, inst, t.year, t.month - 1, t.day, t.hour)
 
 
-def fetch_hour(inst, t, tries=4, timeout=20):
-    """返回 tick 列表 [(ms, ask, bid, av, bv)]；空小时返回 []；彻底失败抛异常。"""
+def fetch_hour(inst, t, tries=6, timeout=45):
+    """返回 tick 列表 [(ms, ask, bid, av, bv)]；空小时返回 []；404 抛 NotFound；彻底失败抛异常。"""
     last = None
     for attempt in range(tries):
-        host = HOSTS[attempt % len(HOSTS)]
+        scheme, host = HOSTS[attempt % len(HOSTS)]
         try:
-            req = urllib.request.Request(hour_url(host, inst, t), headers=UA)
+            req = urllib.request.Request(hour_url(scheme, host, inst, t), headers=UA)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 body = r.read()
             if not body:
@@ -57,9 +65,14 @@ def fetch_hour(inst, t, tries=4, timeout=20):
             if len(out) % 20:
                 raise ValueError("bad payload len=%d" % len(out))
             return [struct.unpack(">IIIff", out[i:i + 20]) for i in range(0, len(out), 20)]
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise NotFound(t.strftime("%Y-%m-%d %H"))
+            last = e
         except Exception as e:
             last = e
-            time.sleep(0.8 + 0.9 * attempt)
+        # 指数退避 + 抖动：2/3/5/8/13 秒
+        time.sleep(min(13.0, 1.6 ** attempt) + 0.4 * (attempt % 3))
     raise RuntimeError("fetch %s %s failed: %r" % (inst, t.strftime("%Y-%m-%d %H"), last))
 
 
@@ -137,16 +150,18 @@ def save_ledger(path, done):
         f.write("\n".join(sorted(done)) + ("\n" if done else ""))
 
 
-def run(inst, start, end, grans, outdir, workers=8, ledger=None):
+def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0):
     hours = [h for h in hour_range(start, end) if h.hour != 22]   # 22:00-22:59 UTC 全市场休市
     done = load_ledger(ledger)
     todo = [h for h in hours if h.strftime("%Y%m%d%H") not in done]
+    if max_hours and len(todo) > max_hours:
+        todo = todo[:max_hours]
     log("区间 %s → %s UTC｜小时 %d 个，已完成 %d，待抓 %d｜并发 %d"
         % (start.strftime("%Y-%m-%d %H"), end.strftime("%Y-%m-%d %H"),
            len(hours), len(hours) - len(todo), len(todo), workers))
 
     total = {g: {} for g in grans}
-    ok = empty = fail = 0
+    ok = empty = fail = unfound = 0
     t0 = time.time()
     if todo:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -155,6 +170,9 @@ def run(inst, start, end, grans, outdir, workers=8, ledger=None):
                 h = futs[fu]
                 try:
                     ticks = fu.result()
+                except NotFound:
+                    unfound += 1
+                    continue
                 except Exception as e:
                     fail += 1
                     log("  ! %s %s" % (h.strftime("%Y-%m-%d %H"), e))
@@ -168,10 +186,11 @@ def run(inst, start, end, grans, outdir, workers=8, ledger=None):
                         total[g].setdefault(k.strftime("%Y-%m"), {})[k] = v
                 ok += 1
                 done.add(h.strftime("%Y%m%d%H"))
-                if i % 20 == 0 or i == len(todo):
+                if i % 10 == 0 or i == len(todo):
                     el = time.time() - t0
-                    log("  %d/%d｜成功 %d 空 %d 失败 %d｜%.0fs｜约剩 %.0fs"
-                        % (i, len(todo), ok, empty, fail, el, el / max(i, 1) * (len(todo) - i)))
+                    log("  %d/%d｜成功 %d 空 %d 失败 %d 未发布 %d｜%.0fs｜约剩 %.0fs"
+                        % (i, len(todo), ok, empty, fail, unfound, el,
+                           el / max(i, 1) * (len(todo) - i)))
             save_ledger(ledger, done)
 
     for g in grans:
@@ -179,8 +198,9 @@ def run(inst, start, end, grans, outdir, workers=8, ledger=None):
             path = os.path.join(outdir, "%s_%dm_%s.csv" % (inst, g, ym))
             n, added = merge_csv(path, rows)
             log("[%s %dm] %s  行数 %d（新增 %d）" % (inst, g, path, n, added))
-    log("完成：成功 %d / 空 %d / 失败 %d，用时 %.0fs" % (ok, empty, fail, time.time() - t0))
-    return fail
+    log("完成：成功 %d / 空 %d / 失败 %d / 未发布 %d，用时 %.0fs"
+        % (ok, empty, fail, unfound, time.time() - t0))
+    return fail, len(todo)
 
 
 def selftest():
@@ -206,7 +226,8 @@ def main():
     ap.add_argument("--days", type=int, default=0)
     ap.add_argument("--grans", default="1,5")
     ap.add_argument("--out", default="data")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--max-hours", type=int, default=0, help="单次最多抓多少小时（分批跑用）")
     ap.add_argument("--ledger", default=None)
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
@@ -225,8 +246,12 @@ def main():
 
     ledger = a.ledger or os.path.join(a.out, ".duka_done.txt")
     grans = [int(x) for x in a.grans.split(",")]
-    log("抓取 %s  %s → %s UTC  grans=%s" % (a.inst, start, end, grans))
-    sys.exit(1 if run(a.inst, start, end, grans, a.out, a.workers, ledger) else 0)
+    log("抓取 %s  %s → %s UTC  grans=%s  workers=%d  max_hours=%d"
+        % (a.inst, start, end, grans, a.workers, a.max_hours))
+    n_fail, n_todo = run(a.inst, start, end, grans, a.out, a.workers, ledger, a.max_hours)
+    if n_todo == 0:
+        sys.exit(3)          # 该区间已无待抓小时
+    sys.exit(1 if n_fail else 0)
 
 
 if __name__ == "__main__":
