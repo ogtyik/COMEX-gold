@@ -1,0 +1,133 @@
+name: spx-duka
+
+# SPX500（S&P500 CFD）1m/5m —— Dukascopy tick 源
+# 背景：HuggingFace bunqi/OANDA_SPX500USD 自 2026-12-12 14:50 UTC 起停更，改用 Dukascopy USA500IDXUSD
+# - schedule: 每天 21:35 UTC（= 05:35 HKT）增量抓最近 4 天，自愈补漏
+# - workflow_dispatch: 手动回填，填 start / end 即可
+# - probe: 只做诊断，逐主机打印状态码
+# - 记账文件 data/.duka_SPX500_done.txt，与 XAU 分开
+
+on:
+  schedule:
+    - cron: "35 21 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "backfill / daily"
+        default: "backfill"
+        required: false
+      start:
+        description: "起（UTC，YYYY-MM-DD）"
+        default: "2026-12-11"
+        required: false
+      end:
+        description: "止（UTC，YYYY-MM-DD）"
+        default: "2026-12-22"
+        required: false
+      days:
+        description: "增量天数（mode=daily 时生效）"
+        default: "4"
+        required: false
+      workers:
+        description: "并发小时数"
+        default: "3"
+        required: false
+      batch:
+        description: "每批抓多少小时（批间自动提交）"
+        default: "40"
+        required: false
+      probe:
+        description: '诊断模式：如 2026-12-11 14,2026-12-15 14，填了就不抓取'
+        default: ""
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: spx-duka
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 抓取
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+          START: ${{ github.event.inputs.start }}
+          END: ${{ github.event.inputs.end }}
+          DAYS: ${{ github.event.inputs.days }}
+          WORKERS: ${{ github.event.inputs.workers }}
+          BATCH: ${{ github.event.inputs.batch }}
+          PROBE: ${{ github.event.inputs.probe }}
+          INST: SPX500
+          NAME: SPX500
+        run: |
+          W="${WORKERS:-3}"
+          B="${BATCH:-40}"
+          if [ -n "$PROBE" ]; then
+            python3 -u fetch_duka.py --inst "$INST" --probe "$PROBE"
+            exit 0
+          fi
+          git config user.name  "spx-duka-bot"
+          git config user.email "actions@users.noreply.github.com"
+          if [ "$MODE" = "backfill" ] && [ -n "$START" ] && [ -n "$END" ]; then
+            RANGE="--start $START --end $END"
+          else
+            RANGE="--days ${DAYS:-4}"
+          fi
+          idle=0
+          for k in 1 2 3 4 5 6 7 8; do
+            echo "::group::batch $k"
+            set +e
+            python3 -u fetch_duka.py --inst "$INST" --name "$NAME" $RANGE --grans 1,5 --out data --workers "$W" --max-hours "$B"
+            rc=$?
+            set -e
+            git add data
+            if git diff --cached --quiet; then
+              idle=$((idle + 1))
+              echo "本批无新增（连续 $idle 批）"
+            else
+              idle=0
+              git commit -m "data: SPX500 dukascopy batch $k $(date -u +%H:%MZ)"
+              git push
+            fi
+            echo "::endgroup::"
+            if [ "$rc" = "3" ]; then echo "无待抓小时，提前结束"; break; fi
+            if [ "$rc" = "4" ]; then echo "预检失败：品种代码不可用，终止"; exit 1; fi
+            if [ "$idle" -ge 2 ]; then echo "连续两批无进展，提前结束"; break; fi
+          done
+
+      - name: 汇总
+        if: always()
+        run: |
+          {
+            echo "### SPX500（dukascopy USA500IDXUSD）"
+            echo ""
+            echo "| 文件 | 行数 | 首根 | 末根 |"
+            echo "|---|---:|---|---|"
+            for f in data/SPX500_*m_2*.csv; do
+              [ -f "$f" ] || continue
+              n=$(( $(wc -l < "$f") - 1 ))
+              echo "| $f | $n | $(sed -n '2p' "$f" | cut -d, -f1) | $(tail -1 "$f" | cut -d, -f1) |"
+            done
+            echo ""
+            echo "已抓小时数：$( [ -f data/.duka_SPX500_done.txt ] && wc -l < data/.duka_SPX500_done.txt || echo 0 )"
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: 提交
+        if: always()
+        run: |
+          git config user.name  "spx-duka-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "无新增数据"
+          else
+            git commit -m "data: SPX500 dukascopy $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi

@@ -38,6 +38,9 @@ UA = {
     "Accept": "*/*",
 }
 SCALE = {"XAUUSD": 1000.0, "USA500IDXUSD": 1000.0, "USATECHIDXUSD": 1000.0, "XAGUSD": 1000.0}
+# 我方品种名 → Dukascopy 品种代码
+ALIAS = {"SPX500": "USA500IDXUSD", "SPX": "USA500IDXUSD", "USA500": "USA500IDXUSD",
+         "NAS100": "USATECHIDXUSD", "XAU": "XAUUSD", "GOLD": "XAUUSD", "SILVER": "XAGUSD"}
 COLS = ["時間(UTC)", "開盤", "最高", "最低", "收盤", "成交量", "來源"]
 
 
@@ -163,7 +166,25 @@ def save_ledger(path, done):
         f.write("\n".join(sorted(done)) + ("\n" if done else ""))
 
 
-def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0):
+def preflight(inst, end):
+    """开跑前先探 1~3 个小时档，确认品种代码/路径有效，避免 260 个小时全白跑。
+
+    返回 True=有数据；False=该品种在这条线路上就是 404（代码错或未开放）；None=网络异常。
+    """
+    for d in (1, 2, 3):
+        t = (end - dt.timedelta(days=d)).replace(hour=12, minute=0, second=0, microsecond=0)
+        try:
+            ticks = fetch_hour(inst, t, tries=2)
+        except NotFound:
+            continue
+        except Exception as e:
+            return None, repr(e)
+        return True, "%s → %d ticks" % (t.strftime("%m-%d %H"), len(ticks))
+    return False, "连续 3 个采样小时都 404"
+
+
+def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0, name=None,
+        check_src=True):
     hours = [h for h in hour_range(start, end) if h.hour != 22]   # 22:00-22:59 UTC 全市场休市
     now = dt.datetime.utcnow().replace(minute=0, second=0, microsecond=0)
     future = [h for h in hours if h > now - dt.timedelta(hours=2)]   # 还没发布的小时，别浪费次数
@@ -181,6 +202,13 @@ def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0):
     ok = empty = fail = unfound = 0
     unfound_hours = []
     t0 = time.time()
+    name = name or inst
+    if todo and check_src:
+        ok_src, msg = preflight(inst, end)
+        if ok_src is False:
+            log("预检失败：%s 在该线路上 404（品种代码错误或未开放）—— %s" % (inst, msg))
+            raise SystemExit(4)
+        log("预检：%s %s" % ("通过" if ok_src else "网络异常（继续跑）", msg))
     if todo:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
             futs = {ex.submit(fetch_hour, inst, h): h for h in todo}
@@ -214,9 +242,9 @@ def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0):
 
     for g in grans:
         for ym, rows in sorted(total[g].items()):
-            path = os.path.join(outdir, "%s_%dm_%s.csv" % (inst, g, ym))
+            path = os.path.join(outdir, "%s_%dm_%s.csv" % (name, g, ym))
             n, added = merge_csv(path, rows)
-            log("[%s %dm] %s  行数 %d（新增 %d）" % (inst, g, path, n, added))
+            log("[%s %dm] %s  行数 %d（新增 %d）" % (name, g, path, n, added))
     if unfound_hours:
         log("未发布(404×2 台主机) %d 个：%s%s"
             % (len(unfound_hours), ", ".join(unfound_hours[:12]),
@@ -276,6 +304,8 @@ def main():
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--max-hours", type=int, default=0, help="单次最多抓多少小时（分批跑用）")
     ap.add_argument("--ledger", default=None)
+    ap.add_argument("--name", default=None, help="输出文件前缀，默认同 inst（例：XAUUSD / SPX500）")
+    ap.add_argument("--no-preflight", action="store_true", help="跳过开跑前的品种可用性预检")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--probe", default=None, help='诊断模式，例：--probe "2026-12-11 08,2026-12-11 12"')
     a = ap.parse_args()
@@ -294,11 +324,17 @@ def main():
     else:
         ap.error("需要 --selftest / --days N / --start + --end")
 
-    ledger = a.ledger or os.path.join(a.out, ".duka_done.txt")
+    ledger = a.ledger
     grans = [int(x) for x in a.grans.split(",")]
-    log("抓取 %s  %s → %s UTC  grans=%s  workers=%d  max_hours=%d"
-        % (a.inst, start, end, grans, a.workers, a.max_hours))
-    n_fail, n_todo, n_prog = run(a.inst, start, end, grans, a.out, a.workers, ledger, a.max_hours)
+    inst = ALIAS.get(a.inst.upper(), a.inst)
+    name = a.name or inst
+    if not ledger:
+        ledger = os.path.join(a.out, ".duka_done.txt" if name == "XAUUSD"
+                              else ".duka_%s_done.txt" % name)
+    log("抓取 %s（Dukascopy %s，输出前缀 %s）  %s → %s UTC  grans=%s  workers=%d  max_hours=%d"
+        % (a.inst, inst, name, start, end, grans, a.workers, a.max_hours))
+    n_fail, n_todo, n_prog = run(inst, start, end, grans, a.out, a.workers, ledger,
+                                a.max_hours, name, not a.no_preflight)
     if n_todo == 0 or (n_prog == 0 and n_fail == 0):
         sys.exit(3)          # 该区间已无待抓小时（剩下的都是未发布或全 404）
     sys.exit(1 if n_fail else 0)

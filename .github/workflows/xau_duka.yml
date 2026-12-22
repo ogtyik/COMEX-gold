@@ -103,6 +103,7 @@ jobs:
             fi
             echo "::endgroup::"
             if [ "$rc" = "3" ]; then echo "无待抓小时，提前结束"; break; fi
+            if [ "$rc" = "4" ]; then echo "预检失败：品种代码不可用，终止"; exit 1; fi
             if [ "$idle" -ge 2 ]; then echo "连续两批无进展，提前结束"; break; fi
           done
 
