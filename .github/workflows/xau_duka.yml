@@ -1,0 +1,87 @@
+name: xau-duka
+
+# XAUUSD 现货 1m/5m（Dukascopy tick 源）
+# - schedule: 每天 21:30 UTC（= 05:30 HKT）增量抓最近 4 天，自愈补漏
+# - workflow_dispatch: 手动回填，填 start / end 即可（例 2026-12-11 ~ 2026-12-22）
+# - mode=selftest: 只做自检（比对 2024-01-05 与 OANDA 档的两个锚点）
+
+on:
+  schedule:
+    - cron: "30 21 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "selftest / backfill / daily"
+        default: "backfill"
+        required: false
+      start:
+        description: "起（UTC，YYYY-MM-DD）"
+        default: "2026-12-11"
+        required: false
+      end:
+        description: "止（UTC，YYYY-MM-DD）"
+        default: "2026-12-22"
+        required: false
+      days:
+        description: "增量天数（mode=daily 时生效）"
+        default: "4"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xau-duka
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 自检（锚点比对）
+        if: github.event.inputs.mode == 'selftest'
+        run: |
+          python3 fetch_duka.py --selftest
+          exit 0
+
+      - name: 抓取
+        if: github.event.inputs.mode != 'selftest'
+        env:
+          MODE: ${{ github.event.inputs.mode }}
+          START: ${{ github.event.inputs.start }}
+          END: ${{ github.event.inputs.end }}
+          DAYS: ${{ github.event.inputs.days }}
+        run: |
+          if [ "$MODE" = "backfill" ] && [ -n "$START" ] && [ -n "$END" ]; then
+            python3 fetch_duka.py --start "$START" --end "$END" --grans 1,5 --out data
+          else
+            python3 fetch_duka.py --days "${DAYS:-4}" --grans 1,5 --out data
+          fi
+
+      - name: 汇总
+        if: github.event.inputs.mode != 'selftest'
+        run: |
+          echo "### XAUUSD（dukascopy）" >> $GITHUB_STEP_SUMMARY
+          for f in data/XAUUSD_*m_*.csv; do
+            [ -f "$f" ] || continue
+            n=$(($(wc -l < "$f") - 1))
+            first=$(sed -n '2p' "$f" | cut -d, -f1)
+            last=$(tail -1 "$f" | cut -d, -f1)
+            echo "| $f | $n | $first | $last |" >> $GITHUB_STEP_SUMMARY
+          done
+
+      - name: 提交
+        if: github.event.inputs.mode != 'selftest'
+        run: |
+          git config user.name  "xau-duka-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "无新增数据"
+          else
+            git commit -m "data: XAUUSD dukascopy $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
