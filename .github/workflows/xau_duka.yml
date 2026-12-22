@@ -4,6 +4,7 @@ name: xau-duka
 # - schedule: 每天 21:30 UTC（= 05:30 HKT）增量抓最近 4 天，自愈补漏
 # - workflow_dispatch: 手动回填，填 start / end 即可（例 2026-12-11 ~ 2026-12-22）
 # - mode=selftest: 只做自检（比对 2024-01-05 与 OANDA 档的两个锚点）
+# - 支持断点续传：已抓小时记在 data/.duka_done.txt，重跑只补缺失部分
 
 on:
   schedule:
@@ -26,6 +27,10 @@ on:
         description: "增量天数（mode=daily 时生效）"
         default: "4"
         required: false
+      workers:
+        description: "并发小时数"
+        default: "8"
+        required: false
 
 permissions:
   contents: write
@@ -37,14 +42,14 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
       - name: 自检（锚点比对）
         if: github.event.inputs.mode == 'selftest'
         run: |
-          python3 fetch_duka.py --selftest
+          python3 -u fetch_duka.py --selftest
           exit 0
 
       - name: 抓取
@@ -54,27 +59,34 @@ jobs:
           START: ${{ github.event.inputs.start }}
           END: ${{ github.event.inputs.end }}
           DAYS: ${{ github.event.inputs.days }}
+          WORKERS: ${{ github.event.inputs.workers }}
         run: |
+          W="${WORKERS:-8}"
           if [ "$MODE" = "backfill" ] && [ -n "$START" ] && [ -n "$END" ]; then
-            python3 fetch_duka.py --start "$START" --end "$END" --grans 1,5 --out data
+            python3 -u fetch_duka.py --start "$START" --end "$END" --grans 1,5 --out data --workers "$W"
           else
-            python3 fetch_duka.py --days "${DAYS:-4}" --grans 1,5 --out data
+            python3 -u fetch_duka.py --days "${DAYS:-4}" --grans 1,5 --out data --workers "$W"
           fi
 
       - name: 汇总
-        if: github.event.inputs.mode != 'selftest'
+        if: github.event.inputs.mode != 'selftest' && always()
         run: |
-          echo "### XAUUSD（dukascopy）" >> $GITHUB_STEP_SUMMARY
-          for f in data/XAUUSD_*m_*.csv; do
-            [ -f "$f" ] || continue
-            n=$(($(wc -l < "$f") - 1))
-            first=$(sed -n '2p' "$f" | cut -d, -f1)
-            last=$(tail -1 "$f" | cut -d, -f1)
-            echo "| $f | $n | $first | $last |" >> $GITHUB_STEP_SUMMARY
-          done
+          {
+            echo "### XAUUSD（dukascopy）"
+            echo ""
+            echo "| 文件 | 行数 | 首根 | 末根 |"
+            echo "|---|---:|---|---|"
+            for f in data/XAUUSD_*m_2*.csv; do
+              [ -f "$f" ] || continue
+              n=$(( $(wc -l < "$f") - 1 ))
+              echo "| $f | $n | $(sed -n '2p' "$f" | cut -d, -f1) | $(tail -1 "$f" | cut -d, -f1) |"
+            done
+            echo ""
+            echo "已抓小时数：$( [ -f data/.duka_done.txt ] && wc -l < data/.duka_done.txt || echo 0 )"
+          } >> $GITHUB_STEP_SUMMARY
 
       - name: 提交
-        if: github.event.inputs.mode != 'selftest'
+        if: github.event.inputs.mode != 'selftest' && always()
         run: |
           git config user.name  "xau-duka-bot"
           git config user.email "actions@users.noreply.github.com"
