@@ -29,11 +29,15 @@ on:
         required: false
       workers:
         description: "并发小时数"
-        default: "4"
+        default: "3"
         required: false
       batch:
         description: "每批抓多少小时（批间自动提交，防止超时丢进度）"
         default: "40"
+        required: false
+      probe:
+        description: '诊断模式：填几个小时（如 2026-12-11 08,2026-12-15 06），逐个主机打印状态码，填了就不抓取'
+        default: ""
         required: false
 
 permissions:
@@ -65,9 +69,14 @@ jobs:
           DAYS: ${{ github.event.inputs.days }}
           WORKERS: ${{ github.event.inputs.workers }}
           BATCH: ${{ github.event.inputs.batch }}
+          PROBE: ${{ github.event.inputs.probe }}
         run: |
-          W="${WORKERS:-4}"
+          W="${WORKERS:-3}"
           B="${BATCH:-40}"
+          if [ -n "$PROBE" ]; then
+            python3 -u fetch_duka.py --probe "$PROBE"
+            exit 0
+          fi
           git config user.name  "xau-duka-bot"
           git config user.email "actions@users.noreply.github.com"
           if [ "$MODE" = "backfill" ] && [ -n "$START" ] && [ -n "$END" ]; then

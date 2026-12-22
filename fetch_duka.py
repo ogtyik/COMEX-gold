@@ -51,8 +51,14 @@ def hour_url(scheme, host, inst, t):
 
 
 def fetch_hour(inst, t, tries=6, timeout=45):
-    """返回 tick 列表 [(ms, ask, bid, av, bv)]；空小时返回 []；404 抛 NotFound；彻底失败抛异常。"""
+    """返回 tick 列表 [(ms, ask, bid, av, bv)]；空小时返回 []；全主机都 404 才抛 NotFound。
+
+    注意：单个主机回 404 不代表"未发布"——CDN 边缘节点会误报。必须在 ≥2 个不同主机
+    都拿到 404 才判定为未发布，否则继续换主机重试。
+    """
     last = None
+    hosts_404 = set()
+    n404 = 0
     for attempt in range(tries):
         scheme, host = HOSTS[attempt % len(HOSTS)]
         try:
@@ -67,8 +73,15 @@ def fetch_hour(inst, t, tries=6, timeout=45):
             return [struct.unpack(">IIIff", out[i:i + 20]) for i in range(0, len(out), 20)]
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                raise NotFound(t.strftime("%Y-%m-%d %H"))
-            last = e
+                # 404 可能是"该小时未发布"，也可能是被限流时边缘节点回的假 404，
+                # 所以只记录、换主机继续试；所有尝试都 404 才判定未发布。
+                n404 += 1
+                hosts_404.add(host)
+                last = e
+                if n404 >= tries:
+                    raise NotFound(t.strftime("%Y-%m-%d %H"))
+            else:
+                last = e
         except Exception as e:
             last = e
         # 指数退避 + 抖动：2/3/5/8/13 秒
@@ -152,16 +165,21 @@ def save_ledger(path, done):
 
 def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0):
     hours = [h for h in hour_range(start, end) if h.hour != 22]   # 22:00-22:59 UTC 全市场休市
+    now = dt.datetime.utcnow().replace(minute=0, second=0, microsecond=0)
+    future = [h for h in hours if h > now - dt.timedelta(hours=2)]   # 还没发布的小时，别浪费次数
+    hours = [h for h in hours if h not in set(future)]
     done = load_ledger(ledger)
     todo = [h for h in hours if h.strftime("%Y%m%d%H") not in done]
+    n_done, n_all = len(hours) - len(todo), len(hours)
     if max_hours and len(todo) > max_hours:
         todo = todo[:max_hours]
-    log("区间 %s → %s UTC｜小时 %d 个，已完成 %d，待抓 %d｜并发 %d"
+    log("区间 %s → %s UTC｜可选小时 %d（已跳过未发布 %d）｜已完成 %d｜本批待抓 %d｜并发 %d"
         % (start.strftime("%Y-%m-%d %H"), end.strftime("%Y-%m-%d %H"),
-           len(hours), len(hours) - len(todo), len(todo), workers))
+           n_all, len(future), n_done, len(todo), workers))
 
     total = {g: {} for g in grans}
     ok = empty = fail = unfound = 0
+    unfound_hours = []
     t0 = time.time()
     if todo:
         with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -172,6 +190,7 @@ def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0):
                     ticks = fu.result()
                 except NotFound:
                     unfound += 1
+                    unfound_hours.append(h.strftime("%Y-%m-%d %H"))
                     continue
                 except Exception as e:
                     fail += 1
@@ -198,9 +217,13 @@ def run(inst, start, end, grans, outdir, workers=4, ledger=None, max_hours=0):
             path = os.path.join(outdir, "%s_%dm_%s.csv" % (inst, g, ym))
             n, added = merge_csv(path, rows)
             log("[%s %dm] %s  行数 %d（新增 %d）" % (inst, g, path, n, added))
+    if unfound_hours:
+        log("未发布(404×2 台主机) %d 个：%s%s"
+            % (len(unfound_hours), ", ".join(unfound_hours[:12]),
+               " …" if len(unfound_hours) > 12 else ""))
     log("完成：成功 %d / 空 %d / 失败 %d / 未发布 %d，用时 %.0fs"
         % (ok, empty, fail, unfound, time.time() - t0))
-    return fail, len(todo)
+    return fail, len(todo), ok + empty
 
 
 def selftest():
@@ -218,6 +241,30 @@ def selftest():
     return 0 if ok else 1
 
 
+def probe(a):
+    """逐个主机打一遍指定小时，打印真实状态码，用来判断 404 是"没发布"还是"被墙"。"""
+    for spec in a.probe.split(","):
+        spec = spec.strip()
+        if not spec:
+            continue
+        try:
+            t = dt.datetime.strptime(spec.replace("T", " "), "%Y-%m-%d %H")
+        except ValueError:
+            log("跳过无法解析: %r" % spec)
+            continue
+        for scheme, host in HOSTS:
+            try:
+                req = urllib.request.Request(hour_url(scheme, host, a.inst, t), headers=UA)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    body = r.read()
+                log("%s  %-5s %-28s %s  %d B" % (t.strftime("%Y-%m-%d %H"), scheme, host, r.status, len(body)))
+            except urllib.error.HTTPError as e:
+                log("%s  %-5s %-28s HTTP %d" % (t.strftime("%Y-%m-%d %H"), scheme, host, e.code))
+            except Exception as e:
+                log("%s  %-5s %-28s ERR %r" % (t.strftime("%Y-%m-%d %H"), scheme, host, e))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--inst", default="XAUUSD")
@@ -226,14 +273,17 @@ def main():
     ap.add_argument("--days", type=int, default=0)
     ap.add_argument("--grans", default="1,5")
     ap.add_argument("--out", default="data")
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--max-hours", type=int, default=0, help="单次最多抓多少小时（分批跑用）")
     ap.add_argument("--ledger", default=None)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--probe", default=None, help='诊断模式，例：--probe "2026-12-11 08,2026-12-11 12"')
     a = ap.parse_args()
 
     if a.selftest:
         sys.exit(selftest())
+    if a.probe:
+        sys.exit(probe(a))
 
     if a.days:
         end = dt.datetime.utcnow().replace(minute=0, second=0, microsecond=0)
@@ -248,9 +298,9 @@ def main():
     grans = [int(x) for x in a.grans.split(",")]
     log("抓取 %s  %s → %s UTC  grans=%s  workers=%d  max_hours=%d"
         % (a.inst, start, end, grans, a.workers, a.max_hours))
-    n_fail, n_todo = run(a.inst, start, end, grans, a.out, a.workers, ledger, a.max_hours)
-    if n_todo == 0:
-        sys.exit(3)          # 该区间已无待抓小时
+    n_fail, n_todo, n_prog = run(a.inst, start, end, grans, a.out, a.workers, ledger, a.max_hours)
+    if n_todo == 0 or (n_prog == 0 and n_fail == 0):
+        sys.exit(3)          # 该区间已无待抓小时（剩下的都是未发布或全 404）
     sys.exit(1 if n_fail else 0)
 
 
