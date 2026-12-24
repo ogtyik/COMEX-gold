@@ -1,9 +1,8 @@
 name: XAU Yahoo 1m-5m (monthly)
 
 on:
-  schedule:
-    # 每天 21:30 UTC = 香港時間 05:30（COMEX 期金 23:00–22:00 UTC 交易，留半小時餘量）
-    - cron: "30 21 * * *"
+  # 定时触发已交给 cron-job.org（外部调 workflow_dispatch），本文件不再设 schedule。
+  # 外部触发带 {"ref":"main"} 即可，其余用默认值。
   workflow_dispatch:
     inputs:
       symbol:
@@ -23,7 +22,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: xau-yahoo
+  # 跨 workflow 共享组：xau-duka / spx-duka / xau-yahoo / oanda-daily 互斥，避免并发推 main
+  group: repo-data-push
   cancel-in-progress: false
 
 jobs:

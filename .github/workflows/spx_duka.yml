@@ -2,19 +2,22 @@ name: spx-duka
 
 # SPX500（S&P500 CFD）1m/5m —— Dukascopy tick 源
 # 背景：HuggingFace bunqi/OANDA_SPX500USD 自 2026-12-12 14:50 UTC 起停更，改用 Dukascopy USA500IDXUSD
-# - schedule: 每天 21:35 UTC（= 05:35 HKT）增量抓最近 4 天，自愈补漏
+# - 触发：由 cron-job.org 定时调 workflow_dispatch，香港时间 05:45（21:45 UTC），mode=daily days=4
 # - workflow_dispatch: 手动回填，填 start / end 即可
 # - probe: 只做诊断，逐主机打印状态码
 # - 记账文件 data/.duka_SPX500_done.txt，与 XAU 分开
+#
+# 2026-12-24：与 xau-duka 同步修复——concurrency 并入跨 workflow 共享组 repo-data-push，
+# 2026-12-24 晚：schedule 全部移除，改由 cron-job.org 外部触发（见 README-duka.md 的调度表）。
 
 on:
-  schedule:
-    - cron: "35 21 * * *"
+  # 定时触发已交给 cron-job.org（外部调 workflow_dispatch），本文件不再设 schedule。
+  # 外部触发必须带 inputs：{"mode":"daily","days":"4"}
   workflow_dispatch:
     inputs:
       mode:
-        description: "backfill / daily"
-        default: "backfill"
+        description: "daily / backfill"
+        default: "daily"
         required: false
       start:
         description: "起（UTC，YYYY-MM-DD）"
@@ -44,8 +47,9 @@ on:
 permissions:
   contents: write
 
+# 跨 workflow 共享组：xau-duka / spx-duka / xau-yahoo / oanda-daily 互斥，避免并发推 main
 concurrency:
-  group: spx-duka
+  group: repo-data-push
   cancel-in-progress: false
 
 jobs:
@@ -75,6 +79,24 @@ jobs:
           fi
           git config user.name  "spx-duka-bot"
           git config user.email "actions@users.noreply.github.com"
+
+          push_retry() {
+            for i in 1 2 3 4 5 6; do
+              if git push; then echo "push 成功（第 $i 次）"; return 0; fi
+              echo "push 被拒（第 $i 次），fetch + rebase 后重试"
+              git fetch --quiet origin "${GITHUB_REF_NAME}"
+              if ! git rebase "origin/${GITHUB_REF_NAME}"; then
+                # .gitattributes 已把 data/*.csv 配成 merge=union，正常不会走到这里；
+                # 真冲突时不猜、不覆盖，回滚并把数据留给 artifact 兜底
+                git rebase --abort
+                echo "::warning::rebase 冲突，已回滚，数据见 run 产物"
+                return 1
+              fi
+              sleep $((i * 3))
+            done
+            return 1
+          }
+
           if [ "$MODE" = "backfill" ] && [ -n "$START" ] && [ -n "$END" ]; then
             RANGE="--start $START --end $END"
           else
@@ -94,7 +116,7 @@ jobs:
             else
               idle=0
               git commit -m "data: SPX500 dukascopy batch $k $(date -u +%H:%MZ)"
-              git push
+              push_retry || { echo "::error::push 连续 6 次失败，本批数据未能入库"; exit 1; }
             fi
             echo "::endgroup::"
             if [ "$rc" = "3" ]; then echo "无待抓小时，提前结束"; break; fi
@@ -124,10 +146,42 @@ jobs:
         run: |
           git config user.name  "spx-duka-bot"
           git config user.email "actions@users.noreply.github.com"
+          push_retry() {
+            for i in 1 2 3 4 5 6; do
+              if git push; then echo "push 成功（第 $i 次）"; return 0; fi
+              echo "push 被拒（第 $i 次），fetch + rebase 后重试"
+              git fetch --quiet origin "${GITHUB_REF_NAME}"
+              if ! git rebase "origin/${GITHUB_REF_NAME}"; then
+                # .gitattributes 已把 data/*.csv 配成 merge=union，正常不会走到这里；
+                # 真冲突时不猜、不覆盖，回滚并把数据留给 artifact 兜底
+                git rebase --abort
+                echo "::warning::rebase 冲突，已回滚，数据见 run 产物"
+                return 1
+              fi
+              sleep $((i * 3))
+            done
+            return 1
+          }
           git add data
-          if git diff --cached --quiet; then
-            echo "无新增数据"
-          else
+          if ! git diff --cached --quiet; then
             git commit -m "data: SPX500 dukascopy $(date -u +%Y-%m-%dT%H:%MZ)"
-            git push
           fi
+          git fetch --quiet origin "${GITHUB_REF_NAME}"
+          if [ -n "$(git log --oneline "origin/${GITHUB_REF_NAME}..HEAD")" ]; then
+            push_retry || { echo "::error::推送失败，数据未入库"; exit 1; }
+          else
+            echo "无新增数据"
+          fi
+
+      # 兜底：push 万一失败，数据仍可从 run 产物里取回
+      - name: 上传产物备份
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spx-duka-data-${{ github.run_number }}
+          path: |
+            data/SPX500_*m_*.csv
+            data/.duka_SPX500_done.txt
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14

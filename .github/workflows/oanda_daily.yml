@@ -1,0 +1,128 @@
+name: oanda-daily
+
+# XAU / SPX500 1m+5m —— OANDA v20 REST 源
+#
+# 用途：补掉 Dukascopy 每天 21:15–22:59 UTC（16:15–17:59 ET）的 105 分钟空档，
+#       并让新数据与 2003–2026 历史主档（本来就是 OANDA 口径）同源。
+#
+# 前置（只做一次）：
+#   1) 仓库 Settings → Secrets and variables → Actions → New repository secret
+#      名字 OANDA_TOKEN，值 = OANDA 后台 Manage API Access 生成的 Personal Access Token
+#      （账号密码不能用于 API，必须是 token）
+#   2) 可选 OANDA_HOST：demo 留空即可（默认 api-fxpractice.oanda.com），
+#      实盘才填 api-fxtrade.oanda.com
+#
+# 调度：20:40 UTC（04:40 HKT，赶在云主机 05:00 管道之前）+ 22:40 UTC（06:40 HKT，收尾当天最后一段）
+# 2026-12-24：与 xau-duka(21:30) / spx-duka(21:50) / xau-yahoo(22:10) 错开，共用 concurrency 组 repo-data-push
+# 没配 token 时：自检步骤直接跳过抓取，不报红、不改数据，Dukascopy 那条线照旧跑。
+
+on:
+  # 本 workflow 尚未启用（缺 OANDA_TOKEN）。定时交给外部 cron，未启用前不要加内部 schedule。
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "daily / backfill / check / list"
+        default: "daily"
+        required: false
+      name:
+        description: "XAU / SPX500 / all"
+        default: "all"
+        required: false
+      start:
+        description: "回填起（UTC，YYYY-MM-DD，mode=backfill 时用）"
+        default: ""
+        required: false
+      end:
+        description: "回填止（UTC，YYYY-MM-DD）"
+        default: ""
+        required: false
+      days:
+        description: "增量天数（mode=daily 时生效）"
+        default: "4"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  # 跨 workflow 共享组，避免并发推 main
+  group: repo-data-push
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 连通性与 token 自检
+        id: chk
+        continue-on-error: true
+        env:
+          OANDA_TOKEN: ${{ secrets.OANDA_TOKEN }}
+          OANDA_HOST: ${{ secrets.OANDA_HOST }}
+        run: |
+          python3 -u fetch_oanda.py --check
+          echo "ok=1" >> $GITHUB_OUTPUT
+
+      - name: 抓取
+        if: steps.chk.outcome == 'success'
+        env:
+          OANDA_TOKEN: ${{ secrets.OANDA_TOKEN }}
+          OANDA_HOST: ${{ secrets.OANDA_HOST }}
+          MODE: ${{ github.event.inputs.mode }}
+          NAME: ${{ github.event.inputs.name }}
+          START: ${{ github.event.inputs.start }}
+          END: ${{ github.event.inputs.end }}
+          DAYS: ${{ github.event.inputs.days }}
+        run: |
+          set -e
+          M="${MODE:-daily}"
+          N="${NAME:-all}"
+          if [ "$M" = "list" ]; then
+            python3 -u fetch_oanda.py --list-instruments
+            exit 0
+          fi
+          if [ "$N" = "all" ]; then LIST="XAU SPX500"; else LIST="$N"; fi
+          if [ "$M" = "backfill" ] && [ -n "$START" ]; then
+            RANGE="--start $START --end ${END:-$(date -u +%Y-%m-%d)}"
+          else
+            RANGE="--days ${DAYS:-4}"
+          fi
+          for i in $LIST; do
+            echo "::group::$i $RANGE"
+            python3 -u fetch_oanda.py --name "$i" $RANGE --out data || echo "!! $i 抓取失败，继续下一个"
+            echo "::endgroup::"
+          done
+
+      - name: 汇总
+        if: always()
+        run: |
+          {
+            echo "### OANDA v20（XAU / SPX500）"
+            echo ""
+            if [ "${{ steps.chk.outcome }}" != "success" ]; then
+              echo "**跳过**：未配置 OANDA_TOKEN，或 token/网络不可用。Dukascopy 那条线不受影响。"
+            else
+              echo "| 文件 | 行数 | 首根 | 末根 |"
+              echo "|---|---:|---|---|"
+              for f in data/*_1m_2*.csv data/*_5m_2*.csv; do
+                [ -f "$f" ] || continue
+                echo "| $f | $(( $(wc -l < "$f") - 1 )) | $(sed -n '2p' "$f" | cut -d, -f1) | $(tail -1 "$f" | cut -d, -f1) |"
+              done
+            fi
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: 提交
+        if: always()
+        run: |
+          git config user.name  "oanda-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "无新增数据"
+          else
+            git commit -m "data: oanda $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi

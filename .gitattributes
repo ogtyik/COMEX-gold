@@ -1,0 +1,8 @@
+# 并发推送合并策略
+# data/ 下都是「按时间戳追加」的 CSV，两个 workflow 同时推 main 时，
+# rebase 遇到同文件重叠区间不该二选一，而要按行并集合并（union driver）。
+# 2026-12-24 新增：xau-duka / spx-duka / xau-yahoo / oanda-daily 共用 data 目录，
+# 之前 push 冲突只能整条丢弃，加此规则后可自动合并且不丢任何一边的行。
+data/*.csv merge=union
+data/.duka_done.txt merge=union
+data/.duka_SPX500_done.txt merge=union

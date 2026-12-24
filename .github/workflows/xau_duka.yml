@@ -1,19 +1,28 @@
 name: xau-duka
 
 # XAUUSD 现货 1m/5m（Dukascopy tick 源）
-# - schedule: 每天 21:30 UTC（= 05:30 HKT）增量抓最近 4 天，自愈补漏
+# - 触发：由 cron-job.org 定时调 workflow_dispatch，香港时间 05:10（21:10 UTC），mode=daily days=4
 # - workflow_dispatch: 手动回填，填 start / end 即可（例 2026-12-11 ~ 2026-12-22）
 # - mode=selftest: 只做自检（比对 2024-01-05 与 OANDA 档的两个锚点）
 # - 支持断点续传：已抓小时记在 data/.duka_done.txt，重跑只补缺失部分
+#
+# 2026-12-24 修复（xau-duka #7 失败根因）：
+#   #7 抓取成功 37/39 小时、写入 12,300 行，但 git push 报
+#   "! [rejected] main -> main (fetch first)" —— 同时段 spx-duka / xau-yahoo 也在推 main，
+#   checkout 时的 dcafdbec 已过期，run 步骤 set -e 直接退出，commit 随 runner 销毁 → 数据全丢。
+#   修复：① concurrency 改为跨 workflow 共享组 repo-data-push；
+#        ② 原来三个 workflow 的 cron 挤在一起（现已全部移除，改外部触发）；
+#        ③ push 改为 push_retry（fetch + rebase + 6 次重试，CSV 冲突取本地刚抓版本）；
+#        ④ 收尾步骤按 "本地是否领先远端" 判断，不再只看暂存区，避免「已 commit 但没推上去」被当成无新增。
 
 on:
-  schedule:
-    - cron: "30 21 * * *"
+  # 定时触发已交给 cron-job.org（外部调 workflow_dispatch），本文件不再设 schedule。
+  # 外部触发必须带 inputs：{"mode":"daily","days":"4"}
   workflow_dispatch:
     inputs:
       mode:
-        description: "selftest / backfill / daily"
-        default: "backfill"
+        description: "daily / backfill / selftest"
+        default: "daily"
         required: false
       start:
         description: "起（UTC，YYYY-MM-DD）"
@@ -43,8 +52,9 @@ on:
 permissions:
   contents: write
 
+# 跨 workflow 共享组：xau-duka / spx-duka / xau-yahoo / oanda-daily 互斥，避免并发推 main
 concurrency:
-  group: xau-duka
+  group: repo-data-push
   cancel-in-progress: false
 
 jobs:
@@ -79,6 +89,25 @@ jobs:
           fi
           git config user.name  "xau-duka-bot"
           git config user.email "actions@users.noreply.github.com"
+
+          # 推送到 main：先同步远端再重试。CSV 是追加型，rebase 冲突时保留本地刚抓的版本
+          push_retry() {
+            for i in 1 2 3 4 5 6; do
+              if git push; then echo "push 成功（第 $i 次）"; return 0; fi
+              echo "push 被拒（第 $i 次），fetch + rebase 后重试"
+              git fetch --quiet origin "${GITHUB_REF_NAME}"
+              if ! git rebase "origin/${GITHUB_REF_NAME}"; then
+                # .gitattributes 已把 data/*.csv 配成 merge=union，正常不会走到这里；
+                # 真冲突时不猜、不覆盖，回滚并把数据留给 artifact 兜底
+                git rebase --abort
+                echo "::warning::rebase 冲突，已回滚，数据见 run 产物"
+                return 1
+              fi
+              sleep $((i * 3))
+            done
+            return 1
+          }
+
           if [ "$MODE" = "backfill" ] && [ -n "$START" ] && [ -n "$END" ]; then
             RANGE="--start $START --end $END"
           else
@@ -99,7 +128,7 @@ jobs:
             else
               idle=0
               git commit -m "data: XAUUSD dukascopy batch $k $(date -u +%H:%MZ)"
-              git push
+              push_retry || { echo "::error::push 连续 6 次失败，本批数据未能入库"; exit 1; }
             fi
             echo "::endgroup::"
             if [ "$rc" = "3" ]; then echo "无待抓小时，提前结束"; break; fi
@@ -129,10 +158,43 @@ jobs:
         run: |
           git config user.name  "xau-duka-bot"
           git config user.email "actions@users.noreply.github.com"
+          push_retry() {
+            for i in 1 2 3 4 5 6; do
+              if git push; then echo "push 成功（第 $i 次）"; return 0; fi
+              echo "push 被拒（第 $i 次），fetch + rebase 后重试"
+              git fetch --quiet origin "${GITHUB_REF_NAME}"
+              if ! git rebase "origin/${GITHUB_REF_NAME}"; then
+                # .gitattributes 已把 data/*.csv 配成 merge=union，正常不会走到这里；
+                # 真冲突时不猜、不覆盖，回滚并把数据留给 artifact 兜底
+                git rebase --abort
+                echo "::warning::rebase 冲突，已回滚，数据见 run 产物"
+                return 1
+              fi
+              sleep $((i * 3))
+            done
+            return 1
+          }
           git add data
-          if git diff --cached --quiet; then
-            echo "无新增数据"
-          else
+          # 有暂存改动就提交；没有但本地已领先远端，也要把漏推的 commit 推上去
+          if ! git diff --cached --quiet; then
             git commit -m "data: XAUUSD dukascopy $(date -u +%Y-%m-%dT%H:%MZ)"
-            git push
           fi
+          git fetch --quiet origin "${GITHUB_REF_NAME}"
+          if [ -n "$(git log --oneline "origin/${GITHUB_REF_NAME}..HEAD")" ]; then
+            push_retry || { echo "::error::推送失败，数据未入库"; exit 1; }
+          else
+            echo "无新增数据"
+          fi
+
+      # 兜底：push 万一失败，数据仍可从 run 产物里取回（2026-12-24 #7 丢数据就是因为没有这一步）
+      - name: 上传产物备份
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xau-duka-data-${{ github.run_number }}
+          path: |
+            data/XAUUSD_*m_*.csv
+            data/.duka_done.txt
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
